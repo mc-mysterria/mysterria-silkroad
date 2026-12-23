@@ -14,10 +14,10 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.*;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
@@ -25,9 +25,10 @@ public class CaravanStorage {
     
     private final File caravanDir;
     private final File transferDir;
-    private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor(task -> new Thread(task, "SilkRoad-Save"));
+    private final ExecutorService writer = Executors.newSingleThreadExecutor(task -> new Thread(task, "SilkRoad-Save"));
     // The last change queued for each file and not on disk yet.
     private final Map<File, FileChange> pending = new ConcurrentHashMap<>();
+    private final CountDownLatch closing = new CountDownLatch(1);
     
     public CaravanStorage() {
         File dataFolder = SilkRoad.getInstance().getDataFolder();
@@ -48,21 +49,31 @@ public class CaravanStorage {
         writer.execute(() -> apply(file, change));
     }
 
+    // A failed change holds back the ones behind it: a transfer on disk before its caravan would double the goods.
     private void apply(File file, FileChange change) {
-        try {
-            change.run();
-            pending.remove(file, change);
-        } catch (Exception e) {
-            SilkRoad.getInstance().getLogger().log(Level.SEVERE, "Failed to write " + file + ", trying again in 10 seconds", e);
-            writer.schedule(() -> {
-                if (pending.get(file) == change) apply(file, change);
-            }, 10, TimeUnit.SECONDS);
+        while (true) {
+            boolean last = closing.getCount() == 0;
+            try {
+                change.run();
+                pending.remove(file, change);
+                return;
+            } catch (Exception e) {
+                SilkRoad.getInstance().getLogger().log(Level.SEVERE, "Failed to write " + file
+                        + (last ? ", its last change is lost" : ", trying again in 10 seconds"), e);
+            }
+            if (last) return;
+            try {
+                closing.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                return;
+            }
         }
     }
 
+    /** Everything still waiting gets one more attempt. */
     public void close() {
-        CompletableFuture.runAsync(() -> {}, writer).join();
-        writer.shutdownNow();
+        closing.countDown();
+        writer.close();
     }
 
     /** False when the caravan cannot be turned into data, so nothing will be written. */
