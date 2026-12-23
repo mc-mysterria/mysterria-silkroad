@@ -10,13 +10,24 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.inventory.ItemStack;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.*;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
 
 public class CaravanStorage {
     
     private final File caravanDir;
     private final File transferDir;
+    private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor(task -> new Thread(task, "SilkRoad-Save"));
+    // The last change queued for each file and not on disk yet.
+    private final Map<File, FileChange> pending = new ConcurrentHashMap<>();
     
     public CaravanStorage() {
         File dataFolder = SilkRoad.getInstance().getDataFolder();
@@ -31,12 +42,36 @@ public class CaravanStorage {
         }
     }
     
-    public void saveCaravan(Caravan caravan) {
+    // Changes reach the disk in the order they were made. The caller's data must be copied before it gets here.
+    private void queue(File file, FileChange change) {
+        pending.put(file, change);
+        writer.execute(() -> apply(file, change));
+    }
+
+    private void apply(File file, FileChange change) {
+        try {
+            change.run();
+            pending.remove(file, change);
+        } catch (Exception e) {
+            SilkRoad.getInstance().getLogger().log(Level.SEVERE, "Failed to write " + file + ", trying again in 10 seconds", e);
+            writer.schedule(() -> {
+                if (pending.get(file) == change) apply(file, change);
+            }, 10, TimeUnit.SECONDS);
+        }
+    }
+
+    public void close() {
+        CompletableFuture.runAsync(() -> {}, writer).join();
+        writer.shutdownNow();
+    }
+
+    /** False when the caravan cannot be turned into data, so nothing will be written. */
+    public boolean saveCaravan(Caravan caravan) {
         File file = new File(caravanDir, caravan.getId() + ".yml");
-        YamlConfiguration config = new YamlConfiguration(file);
+        Map<String, Object> config = new HashMap<>();
         
-        config.set("id", caravan.getId());
-        config.set("name", caravan.getName());
+        config.put("id", caravan.getId());
+        config.put("name", caravan.getName());
         
         // Create location map
         Map<String, Object> locationMap = new HashMap<>();
@@ -46,56 +81,59 @@ public class CaravanStorage {
         locationMap.put("z", caravan.getLocation().getZ());
         locationMap.put("yaw", caravan.getLocation().getYaw());
         locationMap.put("pitch", caravan.getLocation().getPitch());
-        config.set("location", locationMap);
+        config.put("location", locationMap);
         
-        config.set("createdAt", caravan.getCreatedAt());
-        config.set("active", caravan.isActive());
+        config.put("createdAt", caravan.getCreatedAt());
+        config.put("active", caravan.isActive());
         
         Map<String, Object> inventoryMap = new HashMap<>();
         for (Map.Entry<Material, Integer> entry : caravan.getInventory().entrySet()) {
             inventoryMap.put(entry.getKey().name(), entry.getValue());
         }
-        config.set("inventory", inventoryMap);
+        config.put("inventory", inventoryMap);
         
         // Save ItemStack inventory with NBT data
         List<Map<String, Object>> itemStacksList = new ArrayList<>();
-        for (ItemStack itemStack : caravan.getItemInventory()) {
-            if (itemStack != null && itemStack.getType() != Material.AIR) {
-                itemStacksList.add(itemStack.serialize());
+        try {
+            for (ItemStack itemStack : caravan.getItemInventory()) {
+                if (itemStack != null && itemStack.getType() != Material.AIR) {
+                    itemStacksList.add(itemStack.serialize());
+                }
             }
+        } catch (RuntimeException e) {
+            SilkRoad.getInstance().getLogger().log(Level.SEVERE, "Failed to save caravan " + caravan.getId(), e);
+            return false;
         }
-        config.set("itemInventory", itemStacksList);
+        config.put("itemInventory", itemStacksList);
         // Save territory as list of strings
-        config.set("territory", new ArrayList<>(caravan.getTerritoryChunks()));
+        config.put("territory", new ArrayList<>(caravan.getTerritoryChunks()));
         
         // Save members (new unified system)
         List<String> membersList = new ArrayList<>();
         for (UUID memberId : caravan.getMembers()) {
             membersList.add(memberId.toString());
         }
-        config.set("members", membersList);
+        config.put("members", membersList);
         
         // Save empty owners list for backwards compatibility
-        config.set("owners", new ArrayList<>());
+        config.put("owners", new ArrayList<>());
         
         // Save town ownership information (HuskTowns integration)
         if (caravan.getOwningTownName() != null) {
-            config.set("owningTownName", caravan.getOwningTownName());
+            config.put("owningTownName", caravan.getOwningTownName());
         }
         if (caravan.getOwningTownId() != -1) {
-            config.set("owningTownId", caravan.getOwningTownId());
+            config.put("owningTownId", caravan.getOwningTownId());
         }
         
-        try {
-            config.save();
-        } catch (Exception e) {
-            SilkRoad.getInstance().getLogger().severe("Failed to save caravan " + caravan.getId() + ": " + e.getMessage());
-        }
+        queue(file, () -> YamlConfiguration.write(file, config));
+        return true;
     }
     
     public Caravan loadCaravan(String id) {
         File file = new File(caravanDir, id + ".yml");
-        if (!file.exists()) {
+        // A pending change here is the removal of this caravan.
+        if (pending.containsKey(file) || !file.exists()) {
             return null;
         }
         
@@ -232,9 +270,7 @@ public class CaravanStorage {
     
     public void deleteCaravan(String id) {
         File file = new File(caravanDir, id + ".yml");
-        if (file.exists()) {
-            file.delete();
-        }
+        queue(file, () -> Files.deleteIfExists(file.toPath()));
     }
     
     public List<String> getAllCaravanIds() {
@@ -251,25 +287,25 @@ public class CaravanStorage {
     
     public void saveTransfer(ResourceTransfer transfer) {
         File file = new File(transferDir, transfer.getId() + ".yml");
-        YamlConfiguration config = new YamlConfiguration(file);
+        Map<String, Object> config = new HashMap<>();
         
-        config.set("id", transfer.getId());
-        config.set("sourceCaravanId", transfer.getSourceCaravanId());
-        config.set("destinationCaravanId", transfer.getDestinationCaravanId());
-        config.set("playerId", transfer.getPlayerId().toString());
-        config.set("playerName", transfer.getPlayerName());
-        config.set("createdAt", transfer.getCreatedAt());
-        config.set("deliveryTime", transfer.getDeliveryTime());
-        config.set("distance", transfer.getDistance());
-        config.set("cost", transfer.getCost());
-        config.set("status", transfer.getStatus().name());
+        config.put("id", transfer.getId());
+        config.put("sourceCaravanId", transfer.getSourceCaravanId());
+        config.put("destinationCaravanId", transfer.getDestinationCaravanId());
+        config.put("playerId", transfer.getPlayerId().toString());
+        config.put("playerName", transfer.getPlayerName());
+        config.put("createdAt", transfer.getCreatedAt());
+        config.put("deliveryTime", transfer.getDeliveryTime());
+        config.put("distance", transfer.getDistance());
+        config.put("cost", transfer.getCost());
+        config.put("status", transfer.getStatus().name());
         
         // Save legacy Material-based resources (for backwards compatibility)
         Map<String, Object> resourcesMap = new HashMap<>();
         for (Map.Entry<Material, Integer> entry : transfer.getResources().entrySet()) {
             resourcesMap.put(entry.getKey().name(), entry.getValue());
         }
-        config.set("resources", resourcesMap);
+        config.put("resources", resourcesMap);
         
         // Save ItemStack-based resources (preserves NBT data)
         List<Map<String, Object>> itemResourcesList = new ArrayList<>();
@@ -277,13 +313,9 @@ public class CaravanStorage {
             Map<String, Object> itemMap = item.serialize();
             itemResourcesList.add(itemMap);
         }
-        config.set("itemResources", itemResourcesList);
+        config.put("itemResources", itemResourcesList);
         
-        try {
-            config.save();
-        } catch (Exception e) {
-            SilkRoad.getInstance().getLogger().severe("Failed to save transfer " + transfer.getId() + ": " + e.getMessage());
-        }
+        queue(file, () -> YamlConfiguration.write(file, config));
     }
     
     public ResourceTransfer loadTransfer(String id) {
@@ -360,9 +392,7 @@ public class CaravanStorage {
     
     public void deleteTransfer(String id) {
         File file = new File(transferDir, id + ".yml");
-        if (file.exists()) {
-            file.delete();
-        }
+        queue(file, () -> Files.deleteIfExists(file.toPath()));
     }
     
     public List<String> getAllTransferIds() {
@@ -420,5 +450,10 @@ public class CaravanStorage {
         if (s.equalsIgnoreCase("false") || s.equalsIgnoreCase("no") || s.equalsIgnoreCase("n")) return false;
         if (o instanceof Number) return ((Number) o).intValue() != 0;
         return def;
+    }
+
+    @FunctionalInterface
+    private interface FileChange {
+        void run() throws IOException;
     }
 }

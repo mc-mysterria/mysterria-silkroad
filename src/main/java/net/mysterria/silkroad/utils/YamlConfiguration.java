@@ -4,73 +4,34 @@ import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.Yaml;
 
 import java.io.*;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Map;
 
 public class YamlConfiguration {
 
-    private final File file;
-    private final Yaml yaml;
-    private Map<String, Object> data;
+    private final Map<String, Object> data;
 
-    public YamlConfiguration(File file) {
-        this.file = file;
+    public YamlConfiguration(File file) throws IOException {
+        try (InputStream inputStream = new FileInputStream(file)) {
+            Map<String, Object> loaded = new Yaml().load(inputStream);
+            data = loaded == null ? new HashMap<>() : loaded;
+        }
+    }
 
+    // Written aside and moved over, so a crash or a full disk leaves the old file whole.
+    public static void write(File file, Map<String, Object> data) throws IOException {
         DumperOptions options = new DumperOptions();
         options.setDefaultFlowStyle(DumperOptions.FlowStyle.BLOCK);
-        this.yaml = new Yaml(options);
-
-        ensureFileExists();
-        load();
-    }
-
-    private void ensureFileExists() {
-        try {
-            File parentDir = file.getParentFile();
-            if (!parentDir.exists() && parentDir.mkdirs()) {
-                System.out.println("Created directory: " + parentDir.getAbsolutePath());
-            }
-
-            if (!file.exists()) {
-                if (file.createNewFile()) {
-                    System.out.println("Created file: " + file.getAbsolutePath());
-                    data = new HashMap<>();
-                    save();
-                } else {
-                    System.err.println("Failed to create file: " + file.getAbsolutePath());
-                }
-            }
-        } catch (IOException e) {
-            e.printStackTrace();
-        }
-    }
-
-    public void load() {
-        try (InputStream inputStream = new FileInputStream(file)) {
-            data = yaml.load(inputStream);
-            if (data == null) {
-                data = new HashMap<>();
-            }
-        } catch (IOException e) {
-            e.printStackTrace();
-            data = new HashMap<>();
-        }
-    }
-
-    public void save() {
-        try (Writer writer = new FileWriter(file)) {
-            yaml.dump(data, writer);
-        } catch (IOException e) {
-            e.printStackTrace();
-        }
+        Path temp = file.toPath().resolveSibling(file.getName() + ".tmp");
+        Files.writeString(temp, new Yaml(options).dump(data));
+        Files.move(temp, file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
     public Object get(String path) {
         return data.get(path);
-    }
-
-    public void set(String path, Object value) {
-        data.put(path, value);
     }
 
     public Map<String, Object> getSection(String path) {

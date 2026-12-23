@@ -316,9 +316,7 @@ public class CaravanInventoryManagementGUI {
         }
 
         // Save caravan
-        try {
-            caravanManager.saveCaravan(currentCaravan);
-        } catch (Exception e) {
+        if (!caravanManager.saveCaravan(currentCaravan)) {
             // Rollback on save failure
             currentCaravan.removeItemStack(toDeposit, toDeposit.getAmount());
             isProcessing = false;
@@ -448,9 +446,7 @@ public class CaravanInventoryManagementGUI {
         }
 
         // Save caravan
-        try {
-            caravanManager.saveCaravan(currentCaravan);
-        } catch (Exception e) {
+        if (!caravanManager.saveCaravan(currentCaravan)) {
             // Rollback on save failure
             currentCaravan.removeItemStack(toDeposit, toDeposit.getAmount());
             isProcessing = false;

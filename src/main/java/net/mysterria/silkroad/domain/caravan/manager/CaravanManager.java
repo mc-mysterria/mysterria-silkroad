@@ -236,8 +236,9 @@ public class CaravanManager {
         transfer.setStatus(ResourceTransfer.TransferStatus.IN_TRANSIT);
         activeTransfers.put(transferId, transfer);
         
-        storage.saveCaravan(source);
-        storage.saveTransfer(transfer);
+        if (storage.saveCaravan(source)) {
+            storage.saveTransfer(transfer);
+        }
         
         logger.info("Created ItemStack transfer: " + transferId + " from " + sourceCaravanId + " to " + destinationCaravanId + " for " + cost + " shards");
         return transfer;
@@ -287,8 +288,9 @@ public class CaravanManager {
         transfer.setStatus(ResourceTransfer.TransferStatus.IN_TRANSIT);
         activeTransfers.put(transferId, transfer);
         
-        storage.saveCaravan(source);
-        storage.saveTransfer(transfer);
+        if (storage.saveCaravan(source)) {
+            storage.saveTransfer(transfer);
+        }
         
         logger.info("Created legacy transfer: " + transferId + " from " + sourceCaravanId + " to " + destinationCaravanId + " for " + cost + " shards");
         return transfer;
@@ -345,6 +347,11 @@ public class CaravanManager {
         List<String> transferIds = storage.getAllTransferIds();
         for (String id : transferIds) {
             ResourceTransfer transfer = storage.loadTransfer(id);
+            if (transfer != null && transfer.getStatus() == ResourceTransfer.TransferStatus.FAILED) {
+                // Its destination was removed and the goods were never handed out: let the sender claim them.
+                transfer.setStatus(ResourceTransfer.TransferStatus.DELIVERED);
+                storage.saveTransfer(transfer);
+            }
             if (transfer != null && 
                 (transfer.getStatus() == ResourceTransfer.TransferStatus.IN_TRANSIT ||
                  transfer.getStatus() == ResourceTransfer.TransferStatus.PENDING ||
@@ -388,15 +395,8 @@ public class CaravanManager {
     }
     
     private boolean completeTransfer(ResourceTransfer transfer) {
-        Caravan destination = caravans.get(transfer.getDestinationCaravanId());
-        if (destination == null) {
-            transfer.setStatus(ResourceTransfer.TransferStatus.FAILED);
-            storage.saveTransfer(transfer);
-            return false;
-        }
-        
         // Mark as delivered but don't add to caravan inventory yet
-        // Players will need to claim the transfer
+        // Players will need to claim the transfer; the sender can even when the destination is gone
         transfer.setStatus(ResourceTransfer.TransferStatus.DELIVERED);
         storage.saveTransfer(transfer);
         
@@ -622,12 +622,7 @@ public class CaravanManager {
             return false;
         }
 
-        // Save changes with error handling to prevent item loss
-        try {
-            storage.saveCaravan(caravan);
-        } catch (Exception e) {
-            // If save fails, rollback: remove from caravan and return to player
-            logger.severe("Failed to save caravan " + caravanId + " after adding items. Rolling back transaction: " + e.getMessage());
+        if (!storage.saveCaravan(caravan)) {
             caravan.removeItemStack(itemStack, itemStack.getAmount());
             addItemStackToPlayer(player, itemStack);
             return false;
@@ -671,23 +666,13 @@ public class CaravanManager {
             return false;
         }
 
-        // Add to player inventory
         ItemStack toAdd = itemStack.clone();
         toAdd.setAmount(amount);
-        addItemStackToPlayer(player, toAdd);
-
-        // Save changes with error handling
-        try {
-            storage.saveCaravan(caravan);
-        } catch (Exception e) {
-            // If save fails, rollback: remove from player and return to caravan
-            logger.severe("Failed to save caravan " + caravanId + " after removing items. Rolling back transaction: " + e.getMessage());
-            // Remove from player (best effort - items may have been dropped if inventory full)
-            player.getInventory().removeItem(toAdd);
-            // Add back to caravan
+        if (!storage.saveCaravan(caravan)) {
             caravan.addItemStack(toAdd);
             return false;
         }
+        addItemStackToPlayer(player, toAdd);
 
         logger.info("Player " + player.getName() + " removed " + amount + " " + itemStack.getType() + " from caravan " + caravanId);
         return true;
@@ -899,7 +884,9 @@ public class CaravanManager {
         }
         
         // Save caravan changes
-        storage.saveCaravan(caravan);
+        if (!storage.saveCaravan(caravan)) {
+            return false;
+        }
         
         // Remove transfer from active transfers and delete from storage
         activeTransfers.remove(transferId);
@@ -926,8 +913,8 @@ public class CaravanManager {
         return Math.min(config.getMaximumCost(), Math.max(config.getMinimumCost(), totalCost));
     }
 
-    public void saveCaravan(Caravan caravan) {
-        storage.saveCaravan(caravan);
+    public boolean saveCaravan(Caravan caravan) {
+        return storage.saveCaravan(caravan);
     }
     
     /**
@@ -1010,6 +997,7 @@ public class CaravanManager {
         for (ResourceTransfer transfer : activeTransfers.values()) {
             storage.saveTransfer(transfer);
         }
+        storage.close();
     }
     
     // ENERGY SHARD-BASED COST SYSTEM METHODS
